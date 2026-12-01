@@ -38,7 +38,7 @@ HCERTSTORE LoadCert(unsigned char * cert, const wchar_t * password, DWORD certle
 	if (passlen == 2) {
 		password = NULL;
 	}
-	HCERTSTORE store = CRYPT32$PFXImportCertStore(&pfxData, password, PKCS12_ALLOW_OVERWRITE_KEY | PKCS12_ALWAYS_CNG_KSP);
+	HCERTSTORE store = CRYPT32$PFXImportCertStore(&pfxData, password, PKCS12_ALLOW_OVERWRITE_KEY);
 	if(store == NULL)
 	{
 		internal_printf("Failed to import cert, make sure its in the right format: %x\n", KERNEL32$GetLastError());
