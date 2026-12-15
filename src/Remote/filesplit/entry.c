@@ -21,6 +21,12 @@ static const char CHARSET[] =
 #define BASENAME_LEN  8
 #define CHARSET_SIZE  62   /* 26 + 26 + 10 */
 
+// Use a small internal buffer (4KB-4MB) for I/O, independent of user chunk size
+// This allows splitting massive files into large chunks without consuming huge memory
+#define MIN_BUFFER_SIZE (4 * 1024)         /* 4 KB */
+#define DEFAULT_BUFFER_SIZE (1024 * 1024)  /* 1 MB */
+#define MAX_BUFFER_SIZE (4 * 1024 * 1024)  /* 4 MB */
+
 DWORD FileSplit(const char *file_path, int chunk_size)
 {
     DWORD          dwErrorCode    = ERROR_SUCCESS;
@@ -39,7 +45,7 @@ DWORD FileSplit(const char *file_path, int chunk_size)
     int            lastSep        = -1;
     int            i              = 0;
     LARGE_INTEGER  liFileSize     = {0};
-    int            effective_chunk_size = 0;
+    int            internal_buffer_size = 0;
     char           szBaseName[BASENAME_LEN + 1];
 
     if (!file_path || chunk_size <= 0)
@@ -49,8 +55,10 @@ DWORD FileSplit(const char *file_path, int chunk_size)
         goto FileSplit_end;
     }
 
-    // Normalize the path: collapse every \\ -> \ so the printed path and
-    // file operations always use single backslashes (e.g. C:\Users\... ).
+    // Resolve the file's full path with GetFullPathNameA. This normalizes the
+    // path (collapsing duplicate separators, resolving "." and ".." components,
+    // and turning relative paths into absolute ones) instead of relying on a
+    // hand-rolled backslash-collapsing loop.
     pNormPath = (char *)intAlloc(MAX_PATH + 2);
     if (!pNormPath)
     {
@@ -59,48 +67,40 @@ DWORD FileSplit(const char *file_path, int chunk_size)
         goto FileSplit_end;
     }
     {
-        const char *src = file_path;
-        char       *dst = pNormPath;
-        while (*src)
+        DWORD dwLen = KERNEL32$GetFullPathNameA(file_path, MAX_PATH + 2, pNormPath, NULL);
+        if (dwLen == 0)
         {
-            if (src[0] == '\\' && src[1] == '\\')
-            {
-                *dst++ = '\\';
-                src   += 2;
-            }
-            else
-            {
-                *dst++ = *src++;
-            }
+            dwErrorCode = KERNEL32$GetLastError();
+            internal_printf("[-] FileSplit: GetFullPathNameA('%s') failed: 0x%08lX\n",
+                            file_path, dwErrorCode);
+            goto FileSplit_end;
         }
-        *dst = '\0';
+        if (dwLen >= MAX_PATH + 2)
+        {
+            internal_printf("[-] FileSplit: full path too long (%lu >= %d)\n",
+                            dwLen, MAX_PATH + 2);
+            dwErrorCode = ERROR_BUFFER_OVERFLOW;
+            goto FileSplit_end;
+        }
     }
     file_path = pNormPath;  /* shadow the original pointer from here on */
 
-    // Use a small internal buffer (4KB-4MB) for I/O, independent of user chunk size
-    // This allows splitting massive files into large chunks without consuming huge memory
-    #define MIN_BUFFER_SIZE (4 * 1024)         /* 4 KB */
-    #define DEFAULT_BUFFER_SIZE (1024 * 1024)  /* 1 MB */
-    #define MAX_BUFFER_SIZE (4 * 1024 * 1024)  /* 4 MB */
-
-    // Cap chunk_size internally to prevent unreasonable allocations
-    effective_chunk_size = chunk_size;
-    if (effective_chunk_size > MAX_BUFFER_SIZE)
+    // Clamp the internal I/O buffer size. If the requested value falls outside
+    // [MIN_BUFFER_SIZE, MAX_BUFFER_SIZE], fall back to the default buffer size
+    // (and report it) rather than allocating an unreasonable amount of memory.
+    internal_buffer_size = chunk_size;
+    if (internal_buffer_size < MIN_BUFFER_SIZE || internal_buffer_size > MAX_BUFFER_SIZE)
     {
-        effective_chunk_size = DEFAULT_BUFFER_SIZE;
+        internal_buffer_size = DEFAULT_BUFFER_SIZE;
         internal_printf("[*] FileSplit: using %d-byte internal buffer (user requested %d bytes)\n",
-                        effective_chunk_size, chunk_size);
-    }
-    if (effective_chunk_size < MIN_BUFFER_SIZE)
-    {
-        effective_chunk_size = MIN_BUFFER_SIZE;
+                        internal_buffer_size, chunk_size);
     }
 
     // Allocate small internal read/write buffer
-    pBuffer = (BYTE *)intAlloc((DWORD)effective_chunk_size);
+    pBuffer = (BYTE *)intAlloc((DWORD)internal_buffer_size);
     if (!pBuffer)
     {
-        internal_printf("[-] FileSplit: failed to allocate %d-byte internal buffer\n", effective_chunk_size);
+        internal_printf("[-] FileSplit: failed to allocate %d-byte internal buffer\n", internal_buffer_size);
         dwErrorCode = ERROR_NOT_ENOUGH_MEMORY;
         goto FileSplit_end;
     }
@@ -153,7 +153,7 @@ DWORD FileSplit(const char *file_path, int chunk_size)
         internal_printf("[*] Source file    : %s\n",           file_path);
         internal_printf("[*] File size      : %llu byte(s)\n", ullFileSize);
         internal_printf("[*] Chunk size     : %d byte(s)\n",   chunk_size);
-        internal_printf("[*] Buffer size    : %d byte(s)\n",   effective_chunk_size);
+        internal_printf("[*] Buffer size    : %d byte(s)\n",   internal_buffer_size);
         internal_printf("[*] Total chunks   : %llu\n",         ullChunkCount);
     }
 
@@ -241,7 +241,7 @@ DWORD FileSplit(const char *file_path, int chunk_size)
         while (ullChunkBytesWritten < ullChunkRemaining)
         {
             // Determine how much to read in this iteration
-            dwToRead = (DWORD)effective_chunk_size;
+            dwToRead = (DWORD)internal_buffer_size;
             if (dwToRead > (DWORD)(ullChunkRemaining - ullChunkBytesWritten))
                 dwToRead = (DWORD)(ullChunkRemaining - ullChunkBytesWritten);
 
